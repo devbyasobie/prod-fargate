@@ -1,0 +1,56 @@
+name: CD - Deploy to ECS
+
+on:
+  workflow_run:
+    workflows: ["CI - Build & Push"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ECR_REPO: ${{ vars.ECR_REPO || '' }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER || '' }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE || '' }}
+      TASK_DEF_FAMILY: ${{ vars.TASK_DEF_FAMILY || '' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Render new task def with :latest image (simple & effective)
+      - name: Get current task definition
+        id: taskdef
+        run: |
+          aws ecs describe-task-definition --task-definition "$TASK_DEF_FAMILY" \
+            --query 'taskDefinition' > taskdef.json
+          # Swap image to :latest
+          IMG="${ECR_REPO}:latest"
+          jq --arg IMG "$IMG" '.containerDefinitions[0].image = $IMG' taskdef.json > new-taskdef.json
+
+      - name: Register task definition revision
+        id: register
+        run: |
+          arn=$(aws ecs register-task-definition \
+            --cli-input-json file://new-taskdef.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+
+      - name: Update service
+        run: |
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "${{ steps.register.outputs.arn }}" \
+            --force-new-deployment

@@ -1,0 +1,60 @@
+name: CI - Build & Push
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-test-push:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ECR_REPO: ${{ vars.ECR_REPO || '' }}
+      IMAGE_TAG: ${{ secrets.IMAGE_TAG_PREFIX || 'main' }}-${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python for tests
+        uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Install deps & run tests
+        run: |
+          pip install -r app/requirements.txt
+          PYTHONPATH=app pytest -q
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build image
+        run: |
+          docker build -t api:latest -f app/Dockerfile .
+          if [ -z "$ECR_REPO" ]; then
+            echo "ECR_REPO var not set; fail fast." && exit 1
+          fi
+          docker tag api:latest "$ECR_REPO:latest"
+          docker tag api:latest "$ECR_REPO:${IMAGE_TAG}"
+
+      - name: Push image
+        run: |
+          docker push "$ECR_REPO:latest"
+          docker push "$ECR_REPO:${IMAGE_TAG}"
+
+      # Optional quick scan with grype (dev-quality)
+      - name: Scan image (grype)
+        uses: anchore/scan-action@v6
+        with:
+          image: ${{ env.ECR_REPO }}:${{ env.IMAGE_TAG }}
+          fail-build: false
